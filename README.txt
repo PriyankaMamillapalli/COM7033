@@ -1,0 +1,1 @@
+Requires v3.7 or v3.6 frontend assets. Back up app.py and templates. Run patch before copying templates/static. Restart Flask. /requests is a separate authenticated route. Staff history remains accessible inside the assigned request page. Source mismatch aborts safely.

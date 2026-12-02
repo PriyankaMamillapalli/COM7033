@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<section><h1>Audit log</h1><div class="tablewrap"><table><tr><th>Time</th><th>Actor ID</th><th>Event</th><th>Target</th></tr>{% for e in events %}<tr><td>{{e.created|date}}</td><td>{{e.actor}}</td><td>{{e.event}}</td><td>{{e.target}}</td></tr>{% endfor %}</table></div></section>{% endblock %}
