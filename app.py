@@ -112,15 +112,6 @@ class Feedback(db.Model):
     comment=db.Column(db.UnicodeText,nullable=False)
     created=db.Column(db.BigInteger,default=now,nullable=False)
     __table_args__=(CheckConstraint('rating BETWEEN 1 AND 5'),)
-class RequestNotice(db.Model):
-    __bind_key__='cases'
-    id=db.Column(db.Integer,primary_key=True)
-    recipient=db.Column(db.Integer,nullable=False,index=True)
-    case_id=db.Column(db.String(32),db.ForeignKey('case.id'),nullable=False)
-    event=db.Column(db.String(40),nullable=False)
-    seen=db.Column(db.Boolean,default=False,nullable=False)
-    created=db.Column(db.BigInteger,default=now,nullable=False)
-
 def upload_files(c):
     if any(f.filename for f in request.files.values()): abort(400,description='New attachments are disabled.')
 
@@ -138,13 +129,18 @@ def validate_preferences():
     import re
     import phonenumbers as pn
     from email_validator import validate_email, EmailNotValidError
-    priority=request.form.get('priority','Normal')
+    priority=request.form.get('priority','')
     contact=request.form.get('contact','')
     if priority not in ('Low','Normal','High'):
         raise ValueError('Choose a valid priority.')
     if contact=='Email':
         try: address=validate_email(request.form.get('contact_email','').strip(),check_deliverability=False).normalized
         except EmailNotValidError: raise ValueError('Enter a valid email address.') from None
+        domain=address.rsplit('@',1)[1].lower()
+        typos={'gamil.com':'gmail.com','gmial.com':'gmail.com','gmai.com':'gmail.com','gmail.con':'gmail.com','outlok.com':'outlook.com','yaho.com':'yahoo.com','hotmal.com':'hotmail.com'}
+        if domain in typos: raise ValueError('Check your email domain. Did you mean '+typos[domain]+'?')
+        try: address=validate_email(address,check_deliverability=True).normalized
+        except EmailNotValidError: raise ValueError('Enter an email address with a valid mail domain.') from None
         details={'Contact method':'Email','Email address':address}
     elif contact=='Mobile':
         region=request.form.get('country','')
@@ -164,17 +160,6 @@ def save_preferences(c, preferences):
     priority,details=preferences
     db.session.add(RequestPreference(case_id=c.id,priority=priority,details=enc(json.dumps(details))))
 
-def notify_case(c,event):
-    for uid in {c.student,c.staff}-{None,g.user.id}:
-        db.session.add(RequestNotice(recipient=uid,case_id=c.id,event=event))
-
-def notice_query():
-    return RequestNotice.query.filter(RequestNotice.recipient==g.user.id,RequestNotice.case_id.in_(scope().with_entities(Case.id)))
-
-@app.context_processor
-def notice_context():
-    return {'unread_notices':notice_query().filter_by(seen=False).count() if getattr(g,'user',None) else 0}
-
 def roles(*allowed):
     def deco(fn):
         @wraps(fn)
@@ -184,16 +169,6 @@ def roles(*allowed):
             return fn(*a,**kw)
         return wrapped
     return deco
-
-@app.route('/notifications',methods=['GET','POST'])
-@roles(*ROLES)
-def notifications():
-    q=notice_query()
-    if request.method=='POST':
-        q.filter_by(seen=False).update({'seen':True},synchronize_session=False); commit_feedback('Notifications marked as read.'); return redirect(url_for('notifications'))
-    rows=q.order_by(RequestNotice.id.desc()).limit(100).all()
-    refs={c.id:c.reference for c in scope().filter(Case.id.in_([n.case_id for n in rows])).all()}
-    return render_template('notifications.html',rows=rows,refs=refs)
 
 @app.get('/attachment/<aid>')
 @roles('student','staff')
@@ -211,8 +186,21 @@ def submitted(cid):
 @app.cli.command('migrate-request-workspace')
 def migrate_request_workspace():
     with db.engines['cases'].begin() as conn:
-        for model in (Attachment,Feedback,RequestNotice,RequestPreference): model.__table__.create(conn,checkfirst=True)
+        for model in (Attachment,Feedback,RequestPreference): model.__table__.create(conn,checkfirst=True)
     click.echo('Request workspace tables ready.')
+
+@app.cli.command('remove-notification-storage')
+@click.confirmation_option(prompt='Permanently drop the request_notice table and all its records from the configured cases database?')
+def remove_notification_storage():
+    from sqlalchemy import Table, MetaData
+    with db.engines['cases'].begin() as conn:
+        if conn.dialect.name != 'mssql':
+            raise click.ClickException('Expected SQL Server cases database.')
+        if inspect(conn).has_table('request_notice'):
+            Table('request_notice', MetaData()).drop(conn, checkfirst=True)
+            click.echo('Notification table and records removed.')
+        else:
+            click.echo('Notification table already absent.')
 
 def audit(event,target=None,actor=None):
     db.session.add(Audit(event=event,target=str(target) if target is not None else None,actor=actor if actor is not None else getattr(getattr(g,'user',None),'id',None)))
@@ -223,7 +211,7 @@ def commit_feedback(message):
         db.session.rollback()
         app.logger.error('Database write failed during %s', request.endpoint)
         abort(503, description='Unable to confirm the update. Check the current record before retrying.')
-    flash(message, 'success')
+    if message: flash(message, 'success')
 
 @app.errorhandler(503)
 def unavailable(error):
@@ -306,6 +294,11 @@ def otp():
     cid=session.get('pending'); c=db.session.get(Challenge,cid) if cid else None
     if not c or c.used or c.expires<=now() or c.attempts>=5: session.clear(); return redirect(url_for('login'))
     if request.method=='POST':
+        if request.form.get('action')=='resend':
+            if c.expires-now()>270: abort(429)
+            u=db.session.get(User,c.user_id)
+            if not u or not u.active: abort(403)
+            issue(u,c.purpose); return redirect(url_for('otp'))
         code=field('code',6,6)
         # Atomic conditional update prevents concurrent replay and lost attempt increments.
         valid=hmac.compare_digest(c.mac,otp_mac(cid,code)); purpose=c.purpose; uid=c.user_id
@@ -316,7 +309,7 @@ def otp():
         if not u.active: abort(403)
         if purpose=='register': u.verified=True; db.session.commit(); flash('Email verified. Sign in again.','success'); return redirect(url_for('login'))
         token=secrets.token_hex(32); db.session.add(LoginSession(id=digest(token),user_id=uid,created=now(),touched=now())); audit('login_success',actor=uid); db.session.commit(); session['sid']=token; return redirect(url_for('dashboard'))
-    return render_template('form.html',title='Verify email code',fields=[('code','Six-digit code','text')])
+    return render_template('form.html',title='Verify email code',otp_wait=max(0,int(c.expires-now()-270)),fields=[('code','Six-digit code','text')])
 @app.post('/logout')
 @roles(*ROLES)
 def logout():
@@ -372,7 +365,7 @@ def new_case():
         try: preferences=validate_preferences()
         except ValueError as error:
             return render_template('new.html',categories=Category.query.filter_by(active=True).all(),countries=contact_countries(),contact_error=str(error)),400
-        c=Case(id=secrets.token_hex(16),student=g.user.id,category=cat.id,subject=enc(field('subject',150)),description=enc(field('description',5000))); db.session.add(c); db.session.flush(); upload_files(c); save_preferences(c,preferences); audit('case_created',c.id); commit_feedback('Support request submitted successfully!'); return redirect(url_for('submitted',cid=c.id))
+        c=Case(id=secrets.token_hex(16),student=g.user.id,category=cat.id,subject=enc(field('subject',150)),description=enc(field('description',5000))); db.session.add(c); db.session.flush(); upload_files(c); save_preferences(c,preferences); audit('case_created',c.id); commit_feedback(None); return redirect(url_for('submitted',cid=c.id))
     return render_template('new.html',categories=Category.query.filter_by(active=True).all(),countries=contact_countries())
 @app.route('/case/<cid>',methods=['GET','POST'])
 @roles(*ROLES)
@@ -416,7 +409,6 @@ def detail(cid):
                 c.status='In Progress'
                 success_message+=' Request status changed to In Progress.'
         else: abort(403)
-        if action in ('assign','status','message'): notify_case(c,action)
         c.updated=now(); audit('case_'+action,c.id); commit_feedback(success_message)
         return redirect(url_for('dashboard' if c.archived else 'detail',**({} if c.archived else {'cid':cid})))
     msgs=Message.query.filter_by(case_id=cid)

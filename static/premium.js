@@ -10,5 +10,5 @@
  // A second submit event must proceed normally after the visual delay.
 
  document.addEventListener('submit',e=>{if(e.defaultPrevented||e.target===compose)return;const b=e.submitter;if(b){b.classList.add('premium-busy');b.setAttribute('aria-busy','true');} });
- document.addEventListener('click',e=>{const a=e.target.closest('a[href]');if(!a||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.target||a.hasAttribute('download'))return;const u=new URL(a.href,location.href);if(u.origin!==location.origin||u.hash||u.pathname.startsWith('/attachment/')||u.href===location.href)return; if(a.closest('header')||a.classList.contains('view-all'))show(false);});
+ document.addEventListener('click',e=>{const a=e.target.closest('a[href]');if(!a||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.target||a.hasAttribute('download'))return;const u=new URL(a.href,location.href);if(u.origin!==location.origin||u.hash||u.pathname.startsWith('/attachment/')||u.href===location.href)return; if(u.pathname==='/account' && a.closest('header')){e.preventDefault();show(false);setTimeout(()=>location.assign(u.href),3000);return;} if(a.closest('header')||a.classList.contains('view-all'))show(false);});
 })();
